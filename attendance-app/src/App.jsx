@@ -173,18 +173,32 @@ function CameraCapture({ type, onConfirm, onCancel }) {
 
 // --- DRIVER SCAN COMPONENT ---
 function DriverScan() {
-  const [driverName, setDriverName] = useState('')
-  const [plateNumber, setPlateNumber] = useState('')
+  const [drivers, setDrivers] = useState([])
+  const [searchQuery, setSearchQuery] = useState('')
+  const [selectedDriver, setSelectedDriver] = useState(null)
+  const [showDropdown, setShowDropdown] = useState(false)
+  
   const [status, setStatus] = useState('')
   const [statusType, setStatusType] = useState('')
   const [isLoading, setIsLoading] = useState(false)
   const [activeType, setActiveType] = useState(null)
   const [currentGeofence, setCurrentGeofence] = useState(null)
   const [pendingType, setPendingType] = useState(null)
-  // GPS fix obtained in step 1 — reused on submit so we don't ask twice
   const [verifiedPosition, setVerifiedPosition] = useState(null)
 
-  // Load geofence settings (recorded with each scan; NOT used to block the driver)
+  // Load active drivers
+  useEffect(() => {
+    supabase
+      .from('drivers')
+      .select('full_name, plate_number')
+      .eq('active', true)
+      .order('full_name')
+      .then(({ data }) => {
+        if (data) setDrivers(data)
+      })
+  }, [])
+
+  // Load geofence settings
   useEffect(() => {
     let cancelled = false
     supabase
@@ -217,14 +231,33 @@ function DriverScan() {
     setStatusType(type)
   }
 
-  // STEP 1: require LOCATION ON, then open the camera.
-  // (Geofence distance is NOT checked — only that GPS works.)
+  // Filter drivers for the dropdown
+  const filteredDrivers = searchQuery.length > 0 
+    ? drivers.filter(d => 
+        d.full_name.toLowerCase().includes(searchQuery.toLowerCase()) || 
+        d.plate_number?.toLowerCase().includes(searchQuery.toLowerCase())
+      )
+    : []
+
+  const handleSelectDriver = (driver) => {
+    setSelectedDriver(driver)
+    setSearchQuery('')
+    setShowDropdown(false)
+    setStatus('')
+  }
+
+  const handleClearDriver = () => {
+    setSelectedDriver(null)
+    setSearchQuery('')
+  }
+
+  // STEP 1: Location check, then camera
   const handleCheck = async (type) => {
-    if (!driverName.trim()) {
-      return setStatusMsg('❌ Please enter the driver name.', 'error')
+    if (!selectedDriver) {
+      return setStatusMsg('❌ Please select your name first.', 'error')
     }
     if (!currentGeofence) {
-      return setStatusMsg('⏳ Still loading location settings, please try again.', 'info')
+      return setStatusMsg('⏳ Still loading settings, please try again.', 'info')
     }
 
     setStatus('')
@@ -246,7 +279,6 @@ function DriverScan() {
         return
       }
 
-      // ✅ Location is ON — proceed to camera
       setVerifiedPosition(pos)
       setStatusMsg('✅ Location is on. Opening camera…', 'ok')
       setIsLoading(false)
@@ -260,7 +292,7 @@ function DriverScan() {
     }
   }
 
-  // STEP 2: after photo is confirmed
+  // STEP 2: Submit
   const submitAttendance = async (type, photoBlob) => {
     setPendingType(null)
     setIsLoading(true)
@@ -268,15 +300,11 @@ function DriverScan() {
     let uploadedPath = null
 
     try {
-      // Try a fresh fix; fall back to the one from step 1
       setStatusMsg('📍 Confirming location…', 'info')
       const pos = (await getPosition()) || verifiedPosition
 
       if (!pos) {
-        setStatusMsg(
-          '❌ Location is turned off or blocked. Please enable GPS / allow location access, then try again.',
-          'error'
-        )
+        setStatusMsg('❌ Location is turned off or blocked. Please enable GPS, then try again.', 'error')
         return
       }
 
@@ -286,20 +314,20 @@ function DriverScan() {
       const { error: upErr } = await supabase.storage
         .from('attendance-photos')
         .upload(uploadedPath, photoBlob, { contentType: 'image/jpeg' })
+      
       if (upErr) {
         uploadedPath = null
         setStatusMsg(`❌ Photo upload failed: ${upErr.message}`, 'error')
         return
       }
-      const { data: pub } = supabase.storage
-        .from('attendance-photos')
-        .getPublicUrl(uploadedPath)
+      
+      const { data: pub } = supabase.storage.from('attendance-photos').getPublicUrl(uploadedPath)
 
       setStatusMsg('💾 Recording attendance…', 'info')
 
       const { error } = await supabase.from('attendance').insert([{
-        driver_name: driverName.trim(),
-        plate_number: plateNumber.trim().toUpperCase(),
+        driver_name: selectedDriver.full_name,
+        plate_number: selectedDriver.plate_number || '',
         action_type: type,
         latitude:   pos.latitude,
         longitude:  pos.longitude,
@@ -316,11 +344,7 @@ function DriverScan() {
         if (msg.toLowerCase().includes('already clocked in')) {
           setStatusMsg('❌ Already clocked in. Please TIME OUT first.', 'error')
         } else if (msg.toLowerCase().includes('no open clock-in')) {
-          setStatusMsg(
-            '❌ No active TIME IN found. Please TIME IN first. ' +
-            '(If you are sure you already timed in, ask admin to check your record.)',
-            'error'
-          )
+          setStatusMsg('❌ No active TIME IN found. Please TIME IN first.', 'error')
         } else {
           setStatusMsg(`❌ Database Error: ${msg}`, 'error')
         }
@@ -328,8 +352,7 @@ function DriverScan() {
       }
 
       setStatusMsg(`✅ Successfully clocked ${type.toUpperCase()}!`, 'ok')
-      setDriverName('')
-      setPlateNumber('')
+      setSelectedDriver(null)
       setVerifiedPosition(null)
     } catch (e) {
       console.error(e)
@@ -344,40 +367,66 @@ function DriverScan() {
     <Shell>
       <Brand />
 
-      <h1 className="nm-title">Driver Check-In</h1>
-      <p className="nm-subtitle">Enter your details, then tap TIME IN or TIME OUT.</p>
+      <h1 className="nm-title" style={{ fontSize: '24px' }}>Driver Check-In</h1>
+      <p className="nm-subtitle" style={{ marginBottom: '16px' }}>Search your name to begin.</p>
 
       <div className="nm-form">
-        <div className="nm-field">
-          <div className="nm-field-body">
-            <label htmlFor="nm-driver">Driver name</label>
-            <input
-              id="nm-driver"
-              type="text"
-              placeholder="Juan Dela Cruz"
-              value={driverName}
-              onChange={(e) => { setDriverName(e.target.value); setStatus('') }}
-              disabled={isLoading}
-              autoComplete="off"
-            />
-          </div>
-        </div>
-
-        <div className="nm-field">
-          <div className="nm-field-body">
-            <label htmlFor="nm-plate">Plate number</label>
-            <input
-              id="nm-plate"
-              type="text"
-              placeholder="ABC 1234"
-              className="nm-upper"
-              value={plateNumber}
-              onChange={(e) => { setPlateNumber(e.target.value); setStatus('') }}
-              disabled={isLoading}
-              autoComplete="off"
-              autoCapitalize="characters"
-            />
-          </div>
+        {/* Search / Dropdown */}
+        <div className="nm-field" style={{ position: 'relative', flexDirection: 'column', alignItems: 'stretch', gap: '0' }}>
+          {selectedDriver ? (
+            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', padding: '4px 0' }}>
+              <div>
+                <div style={{ fontSize: '15px', fontWeight: '600', color: '#eaf3ff' }}>{selectedDriver.full_name}</div>
+                <div style={{ fontSize: '13px', color: 'var(--nm-muted)', letterSpacing: '1px' }}>{selectedDriver.plate_number || 'No plate assigned'}</div>
+              </div>
+              <button 
+                onClick={handleClearDriver}
+                style={{ background: 'none', border: 'none', color: 'var(--nm-red)', fontSize: '13px', cursor: 'pointer', padding: '8px' }}
+              >
+                Change
+              </button>
+            </div>
+          ) : (
+            <>
+              <div className="nm-field-body">
+                <label htmlFor="nm-search">Search Name or Plate</label>
+                <input
+                  id="nm-search"
+                  type="text"
+                  placeholder="e.g. Juan or ABC 1234"
+                  value={searchQuery}
+                  onChange={(e) => { setSearchQuery(e.target.value); setShowDropdown(true); setStatus(''); }}
+                  onFocus={() => setShowDropdown(true)}
+                  disabled={isLoading}
+                  autoComplete="off"
+                />
+              </div>
+              
+              {/* Dropdown Results */}
+              {showDropdown && searchQuery.length > 0 && (
+                <div style={{ position: 'absolute', top: '100%', left: 0, right: 0, zIndex: 10, marginTop: '4px', background: '#1a2d45', borderRadius: '12px', border: '1px solid rgba(94, 200, 255, 0.3)', boxShadow: '0 10px 30px rgba(0,0,0,0.5)', maxHeight: '200px', overflowY: 'auto' }}>
+                  {filteredDrivers.length > 0 ? (
+                    filteredDrivers.map((d, i) => (
+                      <div 
+                        key={i} 
+                        onClick={() => handleSelectDriver(d)}
+                        style={{ padding: '12px 16px', cursor: 'pointer', borderBottom: i !== filteredDrivers.length - 1 ? '1px solid rgba(255,255,255,0.05)' : 'none', display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}
+                        onMouseEnter={(e) => e.target.style.background = 'rgba(255,255,255,0.05)'}
+                        onMouseLeave={(e) => e.target.style.background = 'transparent'}
+                      >
+                        <span style={{ fontSize: '14px', color: '#eaf3ff' }}>{d.full_name}</span>
+                        <span style={{ fontSize: '12px', color: 'var(--nm-muted)', letterSpacing: '1px' }}>{d.plate_number}</span>
+                      </div>
+                    ))
+                  ) : (
+                    <div style={{ padding: '16px', textAlign: 'center', fontSize: '14px', color: 'var(--nm-muted)' }}>
+                      No drivers found
+                    </div>
+                  )}
+                </div>
+              )}
+            </>
+          )}
         </div>
 
         <div className="nm-actions">
@@ -385,17 +434,17 @@ function DriverScan() {
             type="button"
             className="nm-btn in"
             onClick={() => handleCheck('in')}
-            disabled={isLoading}
+            disabled={isLoading || !selectedDriver}
           >
-            {isLoading && activeType === 'in' ? 'Checking location…' : 'TIME IN'}
+            {isLoading && activeType === 'in' ? 'Checking…' : 'TIME IN'}
           </button>
           <button
             type="button"
             className="nm-btn out"
             onClick={() => handleCheck('out')}
-            disabled={isLoading}
+            disabled={isLoading || !selectedDriver}
           >
-            {isLoading && activeType === 'out' ? 'Checking location…' : 'TIME OUT'}
+            {isLoading && activeType === 'out' ? 'Checking…' : 'TIME OUT'}
           </button>
         </div>
       </div>
@@ -412,7 +461,7 @@ function DriverScan() {
         />
       )}
 
-      <p className="nm-footer">NEMINTSCO · Driver attendance</p>
+      <p className="nm-footer" style={{ marginTop: '20px' }}>NEMINTSCO · Driver attendance</p>
     </Shell>
   )
 }

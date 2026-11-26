@@ -1,12 +1,9 @@
-import React, { useState, useEffect, useMemo, useCallback, useRef } from 'react'
+import React, { useState, useEffect, useMemo, useCallback, useRef, Fragment } from 'react'
 import { supabase } from '../supabaseClient'
 import { useNavigate } from 'react-router-dom'
 import jsPDF from 'jspdf'
 import autoTable from 'jspdf-autotable'
 import './AdminDashboard.css'
-import DriversMap from './DriversMap'
-import './DriversMap.css'
-import useDriverTracking from './useDriverTracking'
 
 const initials = (name = '') =>
   name.split(' ').filter(Boolean).slice(0, 2).map((n) => n[0]).join('').toUpperCase() || '?'
@@ -39,6 +36,9 @@ const isSameDay = (iso, dateStr) => {
   const t = new Date(iso).getTime()
   return t >= new Date(start).getTime() && t < new Date(end).getTime()
 }
+
+const normalizeName = (name = '') =>
+  String(name).toUpperCase().replace(/\s+/g, ' ').trim()
 
 // ---------- HOURS TRACKING ----------
 const DAILY_TARGET_HOURS = 8
@@ -209,20 +209,6 @@ function useToasts() {
 }
 
 export default function AdminDashboard() {
-  // --- Moved/Added Tracking Logic ---
-  // NOTE: You must populate `driver` and `plate` with the actual logged-in driver's data.
-  const [driver] = useState({ name: '' }) 
-  const [plate] = useState('')             
-  const [onDuty, setOnDuty] = useState(false) 
-
-  useDriverTracking({
-    driverName: driver.name,
-    plateNumber: plate,
-    active: onDuty,
-    onError: (e) => console.warn('Tracking:', e.message),
-  })
-  // ----------------------------------
-
   const [logs, setLogs] = useState([])
   const [loading, setLoading] = useState(true)
   const [search, setSearch] = useState('')
@@ -239,9 +225,21 @@ export default function AdminDashboard() {
   const [groupByDriver, setGroupByDriver] = useState(false)
   const [collapsedGroups, setCollapsedGroups] = useState(() => new Set())
   const [selectedDate, setSelectedDate] = useState(() => toDateInput())
-  const [showGeofenceWarnList, setShowGeofenceWarnList] = useState(false)
-  const [driverLocations, setDriverLocations] = useState([])
-  const [showMap, setShowMap] = useState(true)
+  
+  // --- LIVE SYNC & DRAWER ---
+  const [lastUpdated, setLastUpdated] = useState(new Date())
+  const [liveStatus, setLiveStatus] = useState('live') // 'live' | 'offline'
+  const [drawerDriver, setDrawerDriver] = useState(null)
+
+  // ---------- DRIVER DIRECTORY & WARNINGS ----------
+  const [drivers, setDrivers] = useState([])
+  const [driversLoading, setDriversLoading] = useState(true)
+  const [warningModal, setWarningModal] = useState(null)
+
+  // ---------- INLINE PLATE EDIT ----------
+  const [editingPlateDriver, setEditingPlateDriver] = useState(null)
+  const [editPlateValue, setEditPlateValue] = useState('')
+  const [editPlateBusy, setEditPlateBusy] = useState(false)
 
   // ---------- CSV export range state ----------
   const [exportOpen, setExportOpen] = useState(false)
@@ -317,6 +315,34 @@ export default function AdminDashboard() {
 
   useEffect(() => { fetchGeofence() }, [fetchGeofence])
 
+  // ---------- Load active drivers ----------
+  const fetchDrivers = useCallback(async () => {
+    setDriversLoading(true)
+    const { data, error } = await supabase
+      .from('drivers')
+      .select('id, full_name, plate_number, active')
+      .eq('active', true)
+      .order('full_name', { ascending: true })
+    if (error) {
+      console.warn('drivers load failed:', error.message)
+      setDrivers([])
+    } else {
+      setDrivers(data ?? [])
+    }
+    setDriversLoading(false)
+  }, [])
+
+  useEffect(() => { fetchDrivers() }, [fetchDrivers])
+
+  // Keep roster in sync
+  useEffect(() => {
+    const channel = supabase
+      .channel('realtime-drivers')
+      .on('postgres_changes', { event: '*', schema: 'public', table: 'drivers' }, () => fetchDrivers())
+      .subscribe()
+    return () => { supabase.removeChannel(channel) }
+  }, [fetchDrivers])
+
   // ---------- Load logs for selected date ----------
   const fetchLogs = useCallback(async () => {
     const { start, end } = dayBounds(selectedDate)
@@ -333,6 +359,7 @@ export default function AdminDashboard() {
       toast('Failed to load attendance logs.', 'error')
     } else if (data) {
       setLogs(data)
+      setLastUpdated(new Date())
     }
     setLoading(false)
   }, [selectedDate, toast])
@@ -347,6 +374,7 @@ export default function AdminDashboard() {
         'postgres_changes',
         { event: 'INSERT', schema: 'public', table: 'attendance' },
         (payload) => {
+          setLastUpdated(new Date())
           if (!isSameDay(payload.new.created_at, selectedDate)) return
           setLogs((prev) => {
             if (prev.some((l) => l.id === payload.new.id)) return prev
@@ -362,6 +390,7 @@ export default function AdminDashboard() {
         'postgres_changes',
         { event: 'UPDATE', schema: 'public', table: 'attendance' },
         (payload) => {
+          setLastUpdated(new Date())
           if (!isSameDay(payload.new.created_at, selectedDate)) {
             setLogs((prev) => prev.filter((l) => l.id !== payload.new.id))
             return
@@ -373,52 +402,17 @@ export default function AdminDashboard() {
         'postgres_changes',
         { event: 'DELETE', schema: 'public', table: 'attendance' },
         (payload) => {
+          setLastUpdated(new Date())
           setLogs((prev) => prev.filter((l) => l.id !== payload.old.id))
         }
       )
-      .subscribe()
+      .subscribe((status) => {
+        if (status === 'SUBSCRIBED') setLiveStatus('live')
+        else if (status === 'CHANNEL_ERROR' || status === 'TIMED_OUT') setLiveStatus('offline')
+      })
+      
     return () => { supabase.removeChannel(channel) }
   }, [fetchLogs, toast, selectedDate])
-  
-  // ---------- Live driver locations ----------
-  useEffect(() => {
-    let ignore = false
-
-    const load = async () => {
-      const { data, error } = await supabase.from('driver_locations').select('*')
-      if (!ignore && !error && data) setDriverLocations(data)
-    }
-    load()
-
-    const channel = supabase
-      .channel('realtime-driver-locations')
-      .on(
-        'postgres_changes',
-        { event: '*', schema: 'public', table: 'driver_locations' },
-        (payload) => {
-          if (payload.eventType === 'DELETE') {
-            setDriverLocations((prev) =>
-              prev.filter((d) => d.driver_name !== payload.old.driver_name)
-            )
-            return
-          }
-          const row = payload.new
-          setDriverLocations((prev) => {
-            const i = prev.findIndex((d) => d.driver_name === row.driver_name)
-            if (i === -1) return [...prev, row]
-            const next = [...prev]
-            next[i] = row
-            return next
-          })
-        }
-      )
-      .subscribe()
-
-    return () => {
-      ignore = true
-      supabase.removeChannel(channel)
-    }
-  }, [])
 
   // Mobile menu
   useEffect(() => {
@@ -469,12 +463,40 @@ export default function AdminDashboard() {
     navigate('/')
   }
 
+  // ---------- INLINE PLATE EDIT ----------
+  const handleOpenPlateEdit = (driverName, currentPlate) => {
+    const driver = drivers.find(d => normalizeName(d.full_name) === normalizeName(driverName))
+    setEditingPlateDriver(driver || { full_name: driverName, plate_number: currentPlate, id: null })
+    setEditPlateValue(currentPlate || '')
+  }
+
+  const handleSavePlate = async () => {
+    if (!editingPlateDriver.id) {
+      toast('This driver is not in the active roster.', 'error')
+      return
+    }
+    setEditPlateBusy(true)
+    const { error } = await supabase
+      .from('drivers')
+      .update({ plate_number: editPlateValue.trim().toUpperCase() })
+      .eq('id', editingPlateDriver.id)
+
+    setEditPlateBusy(false)
+    if (error) {
+      toast('Failed to update plate: ' + error.message, 'error')
+    } else {
+      toast('Plate updated successfully.', 'success')
+      setEditingPlateDriver(null)
+      fetchDrivers()
+    }
+  }
+
   const stats = useMemo(() => {
     const timeIn = logs.filter((l) => l.action_type === 'in').length
     const timeOut = logs.filter((l) => l.action_type === 'out').length
-    const drivers = new Set(logs.map((l) => l.driver_name)).size
+    const driversCount = new Set(logs.map((l) => l.driver_name)).size
     const pct = timeIn ? Math.round((timeOut / timeIn) * 100) : 0
-    return { total: logs.length, timeIn, timeOut, drivers, pct }
+    return { total: logs.length, timeIn, timeOut, drivers: driversCount, pct }
   }, [logs])
 
   const { driverHours, anomalies } = useMemo(
@@ -551,9 +573,9 @@ export default function AdminDashboard() {
     return { inside, outside, unknown }
   }, [logs, geofence])
 
- const driversBadge = useMemo(() => {
-  return hoursSummary.onDuty + anomalies.size
-}, [hoursSummary.onDuty, anomalies.size])
+  const driversBadge = useMemo(() => {
+    return hoursSummary.onDuty + anomalies.size
+  }, [hoursSummary.onDuty, anomalies.size])
 
   // ---------- OUTSIDE-GEOFENCE WARNING ----------
   const outsideGeofenceDrivers = useMemo(() => {
@@ -574,6 +596,63 @@ export default function AdminDashboard() {
     return list.sort((a, b) => b.distance - a.distance)
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [driverHours, geofence, tick, isToday])
+
+  // ---------- DIRECTORY RECONCILIATION ----------
+  const directorySummary = useMemo(() => {
+    if (!isToday) {
+      return { expected: drivers.length, clockedIn: 0, missing: [], unmatchedLogs: [], overdue: [], plateMismatch: [], active: false }
+    }
+
+    const rosterByKey = new Map()
+    for (const d of drivers) {
+      rosterByKey.set(normalizeName(d.full_name), d)
+    }
+
+    const scannedKeys = new Set()
+    const unmatchedLogs = []
+    const plateMismatch = []
+    for (const l of logs) {
+      const key = normalizeName(l.driver_name)
+      if (rosterByKey.has(key)) {
+        scannedKeys.add(key)
+        const roster = rosterByKey.get(key)
+        if (
+          roster.plate_number &&
+          l.plate_number &&
+          normalizeName(roster.plate_number) !== normalizeName(l.plate_number)
+        ) {
+          plateMismatch.push({
+            driver: roster.full_name,
+            rosterPlate: roster.plate_number,
+            scannedPlate: l.plate_number,
+            log: l,
+          })
+        }
+      } else if (l.driver_name) {
+        unmatchedLogs.push(l)
+      }
+    }
+
+    const missing = drivers.filter((d) => !scannedKeys.has(normalizeName(d.full_name)))
+
+    const overdue = []
+    for (const [driver, h] of driverHours) {
+      if (h.isOnDuty && h.workedHours >= 10) {
+        overdue.push({ driver, hours: h.workedHours, log: h.clockedInLog })
+      }
+    }
+    overdue.sort((a, b) => b.hours - a.hours)
+
+    return {
+      expected: drivers.length,
+      clockedIn: scannedKeys.size,
+      missing,
+      unmatchedLogs,
+      overdue,
+      plateMismatch,
+      active: true,
+    }
+  }, [drivers, logs, driverHours, isToday])
 
   // ---------- DELETE ----------
   const handleDelete = async (id) => {
@@ -1044,33 +1123,54 @@ export default function AdminDashboard() {
   const renderRow = (log) => {
     const h = driverHours.get(log.driver_name)
     const isAnomaly = anomalies.has(log.id)
+    
+    // Row Urgency
+    let urgentClass = ''
+    if (h && h.isOnDuty) {
+      if (h.workedHours >= 10) urgentClass = 'row-overdue'
+      else if (h.workedHours >= 8) urgentClass = 'row-warning'
+    }
+
     return (
       <tr
         key={log.id}
-        className={`${isAnomaly ? 'ad-row-anomaly' : ''} ${log.auto_closed ? 'ad-row-auto' : ''}`}
+        className={`${isAnomaly ? 'ad-row-anomaly' : ''} ${log.auto_closed ? 'ad-row-auto' : ''} ${urgentClass}`}
       >
         <td className="cell-driver">
           <div className="ad-driver">
             <span className="ad-avatar sm" aria-hidden="true">{initials(log.driver_name)}</span>
-            <span className="ad-driver-name">{log.driver_name}</span>
+            <button 
+              onClick={() => setDrawerDriver(log.driver_name)}
+              className="ad-driver-name" 
+              style={{ background: 'none', border: 'none', padding: 0, cursor: 'pointer', textDecoration: 'underline', color: 'var(--ink)' }}
+            >
+              {log.driver_name}
+            </button>
             {log.auto_closed && (
-              <span
-                className="ad-auto-badge"
-                title="Legacy forced clock-out. Safe to delete to restore active hours."
-              >
-                AUTO-BUG
-              </span>
+              <span className="ad-auto-badge" title="Legacy forced clock-out. Safe to delete to restore active hours.">AUTO-BUG</span>
             )}
             {isAnomaly && (
-              <span
-                className="ad-anomaly-badge"
-                title="Duplicate, out-of-order, or unclosed scan — ignored for hours calculation"
-                aria-label="Anomaly"
-              >⚠</span>
+              <span className="ad-anomaly-badge" title="Duplicate, out-of-order, or unclosed scan — ignored for hours calculation" aria-label="Anomaly">⚠</span>
             )}
           </div>
         </td>
-        <td data-label="Plate">{log.plate_number}</td>
+        
+        {/* PLATE CELL - INLINE EDIT */}
+        <td data-label="Plate">
+          <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
+            <span>{log.plate_number}</span>
+            {canDelete && (
+              <button 
+                onClick={() => handleOpenPlateEdit(log.driver_name, log.plate_number)}
+                title="Edit driver's assigned plate"
+                style={{ background: 'none', border: 'none', cursor: 'pointer', color: 'var(--muted)', padding: 0, fontSize: '14px' }}
+              >
+                ✎
+              </button>
+            )}
+          </div>
+        </td>
+
         <td data-label="Time">{new Date(log.created_at).toLocaleTimeString()}</td>
         <td data-label="Action">
           <span className={`ad-badge ${log.action_type}`}>
@@ -1120,6 +1220,16 @@ export default function AdminDashboard() {
     )
   }
 
+  // --- DRAWER LOGIC ---
+  const drawerData = useMemo(() => {
+    if (!drawerDriver) return null;
+    const driverLogs = logs.filter(l => l.driver_name === drawerDriver).sort((a,b) => new Date(a.created_at) - new Date(b.created_at));
+    return {
+      logs: driverLogs,
+      hours: driverHours.get(drawerDriver)
+    }
+  }, [drawerDriver, logs, driverHours]);
+
   return (
     <div className="ad-shell">
       <div className="ad-toasts" role="status" aria-live="polite">
@@ -1131,28 +1241,17 @@ export default function AdminDashboard() {
         ))}
       </div>
 
-      <div
-        className={`ad-backdrop ${menuOpen ? 'show' : ''}`}
-        onClick={closeMenu}
-        aria-hidden="true"
-      />
+      <div className={`ad-backdrop ${menuOpen ? 'show' : ''}`} onClick={closeMenu} aria-hidden="true" />
 
-      <aside
-        id="ad-sidebar"
-        ref={sidebarRef}
-        className={`ad-sidebar ${menuOpen ? 'open' : ''}`}
-        aria-label="Main navigation"
-      >
+      <aside id="ad-sidebar" ref={sidebarRef} className={`ad-sidebar ${menuOpen ? 'open' : ''}`} aria-label="Main navigation">
         <div className="ad-brand">
           <span className="ad-brand-mark" aria-hidden="true">N</span>
           <span>NEMINTSCO</span>
         </div>
-
         <div className="ad-user">
           <div className="ad-avatar" aria-hidden="true">AD</div>
           <span>Admin</span>
         </div>
-
         <p className="ad-nav-label">DASHBOARDS</p>
         <nav className="ad-nav">
           <button className="active" aria-current="page" onClick={closeMenu}>▦ Attendance</button>
@@ -1166,7 +1265,6 @@ export default function AdminDashboard() {
             )}
           </button>
         </nav>
-
         <p className="ad-nav-label">SETTINGS</p>
         <nav className="ad-nav">
           <button disabled>⚙ Settings</button>
@@ -1176,55 +1274,33 @@ export default function AdminDashboard() {
 
       <main className="ad-main">
         <header className="ad-topbar">
-          <button
-            ref={burgerRef}
-            className="ad-burger"
-            onClick={() => setMenuOpen((v) => !v)}
-            aria-label={menuOpen ? 'Close navigation menu' : 'Open navigation menu'}
-            aria-expanded={menuOpen}
-            aria-controls="ad-sidebar"
-          >☰</button>
+          <button ref={burgerRef} className="ad-burger" onClick={() => setMenuOpen((v) => !v)} aria-label={menuOpen ? 'Close navigation menu' : 'Open navigation menu'} aria-expanded={menuOpen} aria-controls="ad-sidebar">☰</button>
           <div className="ad-crumbs"><span>Dashboards</span> / <strong>Attendance</strong></div>
-          <div className="ad-live" aria-label={isToday ? 'Live data' : 'Historical data'}>
-            {isToday ? <><i aria-hidden="true" /> Live</> : <>📅 {selectedDate}</>}
+          
+          {/* LIVE INDICATOR */}
+          <div className="ad-live" aria-label={liveStatus === 'live' ? 'Live data' : 'Connection lost'} style={{ background: liveStatus === 'live' ? '' : 'var(--red)', color: liveStatus === 'live' ? '' : '#fff' }}>
+            {liveStatus === 'live' ? (
+              <><i aria-hidden="true" /> Live</>
+            ) : (
+              <>⚠ Reconnecting...</>
+            )}
+            <span style={{ fontSize: '11px', marginLeft: '8px', opacity: 0.7 }}>
+              Updated {timeAgo(lastUpdated)}
+            </span>
           </div>
         </header>
 
-        {/* ---------- Hero banner ---------- */}
         <section className="ad-hero" aria-label="Attendance overview">
           <div className="ad-hero-text">
             <h1>FLEET ATTENDANCE<br />OVERVIEW</h1>
             <p>Live time in and time out for every NEMINTSCO driver.</p>
             <div className="ad-date-controls">
-              <button
-                className={`ad-btn ${isToday ? 'on' : ''}`}
-                onClick={() => setSelectedDate(toDateInput())}
-                title="Show today's attendance"
-              >Today</button>
-              <button
-                className="ad-btn"
-                onClick={() => {
-                  const y = new Date(); y.setDate(y.getDate() - 1)
-                  setSelectedDate(toDateInput(y))
-                }}
-                title="Show yesterday's attendance"
-              >Yesterday</button>
-              <input
-                type="date"
-                className="ad-date-input"
-                value={selectedDate}
-                max={toDateInput()}
-                onChange={(e) => setSelectedDate(e.target.value)}
-                aria-label="Select attendance date"
-              />
-              <span className="ad-date">
-                {new Date(selectedDate + 'T00:00:00').toLocaleDateString(undefined, {
-                  weekday: 'long', month: 'long', day: 'numeric',
-                })}
-              </span>
+              <button className={`ad-btn ${isToday ? 'on' : ''}`} onClick={() => setSelectedDate(toDateInput())} title="Show today's attendance">Today</button>
+              <button className="ad-btn" onClick={() => { const y = new Date(); y.setDate(y.getDate() - 1); setSelectedDate(toDateInput(y)) }} title="Show yesterday's attendance">Yesterday</button>
+              <input type="date" className="ad-date-input" value={selectedDate} max={toDateInput()} onChange={(e) => setSelectedDate(e.target.value)} aria-label="Select attendance date" />
+              <span className="ad-date">{new Date(selectedDate + 'T00:00:00').toLocaleDateString(undefined, { weekday: 'long', month: 'long', day: 'numeric' })}</span>
             </div>
           </div>
-
           <div className="ad-hero-cards">
             <div className="ad-glass">
               <div className="t">Time in</div>
@@ -1237,12 +1313,51 @@ export default function AdminDashboard() {
               <div className="bar"><i style={{ width: `${Math.min(100, stats.pct)}%` }} /></div>
             </div>
           </div>
-
           <div className="ad-hero-kpis">
             <div><strong>{hoursSummary.onDuty}</strong>On duty</div>
             <div><strong>{geoSummary.inside}</strong>In geofence</div>
           </div>
         </section>
+
+        {isToday && (
+          <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(240px, 1fr))', gap: '16px', marginBottom: '16px' }}>
+            {directorySummary.overdue.length > 0 && (
+              <button onClick={() => setWarningModal({ type: 'overdue', title: 'Overdue Clock-Outs' })} className="ad-card" style={{ display: 'flex', flexDirection: 'column', alignItems: 'flex-start', padding: '16px', border: '1px solid rgba(229,83,75,0.3)', background: 'rgba(229,83,75,0.05)', cursor: 'pointer', textAlign: 'left' }}>
+                <span style={{ fontSize: '20px', marginBottom: '8px' }}>⏰</span>
+                <h3 style={{ margin: 0, fontSize: '16px', color: 'var(--red)' }}>{directorySummary.overdue.length} Overdue</h3>
+                <p style={{ margin: '4px 0 0', fontSize: '13px', color: 'var(--muted)' }}>On duty for over 10 hours.</p>
+              </button>
+            )}
+            {directorySummary.missing.length > 0 && (
+              <button onClick={() => setWarningModal({ type: 'missing', title: 'Missing Drivers' })} className="ad-card" style={{ display: 'flex', flexDirection: 'column', alignItems: 'flex-start', padding: '16px', border: '1px solid rgba(217,138,31,0.3)', background: 'rgba(217,138,31,0.05)', cursor: 'pointer', textAlign: 'left' }}>
+                <span style={{ fontSize: '20px', marginBottom: '8px' }}>⚠️</span>
+                <h3 style={{ margin: 0, fontSize: '16px', color: 'var(--amber)' }}>{directorySummary.missing.length} Missing</h3>
+                <p style={{ margin: '4px 0 0', fontSize: '13px', color: 'var(--muted)' }}>Expected today but haven't clocked in.</p>
+              </button>
+            )}
+            {directorySummary.unmatchedLogs.length > 0 && (
+              <button onClick={() => setWarningModal({ type: 'unmatched', title: 'Unknown Names' })} className="ad-card" style={{ display: 'flex', flexDirection: 'column', alignItems: 'flex-start', padding: '16px', border: '1px solid rgba(217,138,31,0.3)', background: 'rgba(217,138,31,0.05)', cursor: 'pointer', textAlign: 'left' }}>
+                <span style={{ fontSize: '20px', marginBottom: '8px' }}>❓</span>
+                <h3 style={{ margin: 0, fontSize: '16px', color: 'var(--amber)' }}>{directorySummary.unmatchedLogs.length} Unmatched</h3>
+                <p style={{ margin: '4px 0 0', fontSize: '13px', color: 'var(--muted)' }}>Scans using names not in the roster.</p>
+              </button>
+            )}
+            {directorySummary.plateMismatch.length > 0 && (
+              <button onClick={() => setWarningModal({ type: 'mismatch', title: 'Plate Mismatches' })} className="ad-card" style={{ display: 'flex', flexDirection: 'column', alignItems: 'flex-start', padding: '16px', border: '1px solid rgba(217,138,31,0.3)', background: 'rgba(217,138,31,0.05)', cursor: 'pointer', textAlign: 'left' }}>
+                <span style={{ fontSize: '20px', marginBottom: '8px' }}>🔁</span>
+                <h3 style={{ margin: 0, fontSize: '16px', color: 'var(--amber)' }}>{directorySummary.plateMismatch.length} Mismatches</h3>
+                <p style={{ margin: '4px 0 0', fontSize: '13px', color: 'var(--muted)' }}>Scanned plate differs from roster.</p>
+              </button>
+            )}
+            {outsideGeofenceDrivers.length > 0 && (
+              <button onClick={() => setWarningModal({ type: 'geofence', title: 'Outside Geofence' })} className="ad-card" style={{ display: 'flex', flexDirection: 'column', alignItems: 'flex-start', padding: '16px', border: '1px solid rgba(229,83,75,0.3)', background: 'rgba(229,83,75,0.05)', cursor: 'pointer', textAlign: 'left' }}>
+                <span style={{ fontSize: '20px', marginBottom: '8px' }}>📍</span>
+                <h3 style={{ margin: 0, fontSize: '16px', color: 'var(--red)' }}>{outsideGeofenceDrivers.length} Outside</h3>
+                <p style={{ margin: '4px 0 0', fontSize: '13px', color: 'var(--muted)' }}>On duty, but outside the geofence.</p>
+              </button>
+            )}
+          </div>
+        )}
 
         <section className="ad-stats" aria-label="Attendance summary">
           <div className="ad-card">
@@ -1283,69 +1398,10 @@ export default function AdminDashboard() {
           <div className="ad-hours-chip ad-geo-config">
             <span className="label">Geofence · {geofence.radiusMeters}m</span>
             <div className="ad-geo-config-actions">
-              <button
-                className="ad-btn"
-                onClick={() => { setGeoDraft(geofence); setGeoEditorOpen(true) }}
-                title="Edit geofence center and radius"
-              >⚙ Edit geofence</button>
+              <button className="ad-btn" onClick={() => { setGeoDraft(geofence); setGeoEditorOpen(true) }} title="Edit geofence center and radius">⚙ Edit geofence</button>
             </div>
           </div>
         </section>
-
-        {isToday && outsideGeofenceDrivers.length > 0 && (
-          <section className="ad-autoclose-banner" role="alert">
-            <div
-              className="ad-warn-header"
-              onClick={() => setShowGeofenceWarnList(v => !v)}
-              style={{ cursor: 'pointer', display: 'flex', alignItems: 'center', gap: '8px', userSelect: 'none' }}
-            >
-              <strong style={{ fontSize: '16px' }}>{showGeofenceWarnList ? '▾' : '▸'}</strong>
-              <strong>⚠ {outsideGeofenceDrivers.length} driver(s)</strong> currently have an open session and were last seen <b>outside the geofence</b>.
-            </div>
-
-            {showGeofenceWarnList && (
-              <>
-                <ul className="ad-geo-warn-list">
-                  {outsideGeofenceDrivers.map((c) => (
-                    <li key={c.log.id}>
-                      <strong>{c.driver}</strong> — {c.distance}m away
-                      {c.log.latitude != null && c.log.longitude != null && (
-                        <>
-                          {' '}·{' '}
-                          <a
-                            href={mapsLink(c.log.latitude, c.log.longitude)}
-                            target="_blank"
-                            rel="noopener noreferrer"
-                          >
-                            view location
-                          </a>
-                        </>
-                      )}
-                    </li>
-                  ))}
-                </ul>
-                <small>Drivers are <b>not</b> clocked out automatically. Verify with the driver, then clock them out manually or adjust the geofence if the radius/center is wrong.</small>
-              </>
-            )}
-          </section>
-        )}
-        {isToday && (
-  <section className="ad-card ad-panel ad-map-card" aria-label="Live driver map">
-    <div className="ad-panel-head">
-      <h3>Live driver map</h3>
-      <button className="ad-btn" onClick={() => setShowMap((v) => !v)} aria-expanded={showMap}>
-        {showMap ? 'Hide map' : 'Show map'}
-      </button>
-    </div>
-    {showMap && (
-      <DriversMap
-        locations={driverLocations}
-        geofence={geofence}
-        driverHours={driverHours}
-      />
-    )}
-  </section>
-)}
 
         <section className="ad-grid">
           <div className="ad-card ad-panel ad-panel-donut">
@@ -1354,11 +1410,7 @@ export default function AdminDashboard() {
               <div className="ad-donut">
                 <svg viewBox="0 0 180 180" role="img" aria-label="Scans split by type">
                   <circle cx="90" cy="90" r={R} className="ring-bg" />
-                  <circle
-                    cx="90" cy="90" r={R} className="ring-fg"
-                    strokeDasharray={`${C * inShare} ${C}`}
-                    transform="rotate(-90 90 90)"
-                  />
+                  <circle cx="90" cy="90" r={R} className="ring-fg" strokeDasharray={`${C * inShare} ${C}`} transform="rotate(-90 90 90)" />
                 </svg>
                 <div className="ad-donut-label">
                   <strong>{stats.total}</strong>
@@ -1394,75 +1446,28 @@ export default function AdminDashboard() {
           <div className="ad-panel-head">
             <h3>Attendance log</h3>
             <div className="ad-tools">
-              <input
-                type="search"
-                placeholder="Search driver or plate…"
-                value={search}
-                onChange={(e) => setSearch(e.target.value)}
-                aria-label="Search driver or plate"
-              />
+              <input type="search" placeholder="Search driver or plate…" value={search} onChange={(e) => setSearch(e.target.value)} aria-label="Search driver or plate" />
               <div className="ad-pills" role="group" aria-label="Filter by action">
                 {['all', 'in', 'out', 'overtime'].map((f) => (
-                  <button
-                    key={f}
-                    className={filter === f ? 'active' : ''}
-                    onClick={() => setFilter(f)}
-                    aria-pressed={filter === f}
-                  >
+                  <button key={f} className={filter === f ? 'active' : ''} onClick={() => setFilter(f)} aria-pressed={filter === f}>
                     {f === 'all' ? 'All' : f === 'in' ? 'Time in' : f === 'out' ? 'Time out' : 'Overtime'}
                   </button>
                 ))}
               </div>
               <div className="ad-group-toggle" role="group" aria-label="Display mode">
-                <button
-                  className={`ad-btn ${groupByDriver ? 'on' : ''}`}
-                  onClick={() => setGroupByDriver((v) => !v)}
-                  aria-pressed={groupByDriver}
-                  title="Group rows by driver"
-                >
+                <button className={`ad-btn ${groupByDriver ? 'on' : ''}`} onClick={() => setGroupByDriver((v) => !v)} aria-pressed={groupByDriver} title="Group rows by driver">
                   ⇅ {groupByDriver ? 'Grouped' : 'Group by driver'}
                 </button>
               </div>
               <div className="ad-actions">
-                <button
-                  className="ad-btn export"
-                  onClick={handleExport}
-                  disabled={visibleLogs.length === 0}
-                  title={`Download ${selectedDate} view as CSV`}
-                >⭳ Export CSV</button>
-
-                <button
-                  className="ad-btn export"
-                  onClick={() => setExportOpen(true)}
-                  title="Export records across a date range (CSV)"
-                >📅 Export range</button>
-
-                <button
-                  className="ad-btn export"
-                  onClick={() => { setPdfFrom(selectedDate); setPdfTo(selectedDate); setPdfOpen(true) }}
-                  title="Export records with photos as PDF"
-                >📄 Export PDF</button>
-
+                <button className="ad-btn export" onClick={handleExport} disabled={visibleLogs.length === 0} title={`Download ${selectedDate} view as CSV`}>⭳ Export CSV</button>
+                <button className="ad-btn export" onClick={() => setExportOpen(true)} title="Export records across a date range (CSV)">📅 Export range</button>
+                <button className="ad-btn export" onClick={() => { setPdfFrom(selectedDate); setPdfTo(selectedDate); setPdfOpen(true) }} title="Export records with photos as PDF">📄 Export PDF</button>
                 {canDelete && (
-                  <button
-                    className="ad-btn danger"
-                    onClick={handleClearAll}
-                    disabled={clearing || logs.length === 0}
-                    title={`Delete all attendance records from ${selectedDate}`}
-                  >{clearing ? 'Clearing…' : `🗑 Clear ${selectedDate}`}</button>
+                  <button className="ad-btn danger" onClick={handleClearAll} disabled={clearing || logs.length === 0} title={`Delete all attendance records from ${selectedDate}`}>{clearing ? 'Clearing…' : `🗑 Clear ${selectedDate}`}</button>
                 )}
-
                 {canDelete && (
-                  <button
-                    className="ad-btn danger"
-                    onClick={() => {
-                      setDeleteFrom(exportFrom)
-                      setDeleteTo(exportTo)
-                      setDeleteCount(null)
-                      setDeleteRangeOpen(true)
-                    }}
-                    title="Delete attendance records across a date range"
-                  >🗑 Delete range</button>
+                  <button className="ad-btn danger" onClick={() => { setDeleteFrom(exportFrom); setDeleteTo(exportTo); setDeleteCount(null); setDeleteRangeOpen(true) }} title="Delete attendance records across a date range">🗑 Delete range</button>
                 )}
               </div>
             </div>
@@ -1497,15 +1502,10 @@ export default function AdminDashboard() {
                     grouped.map((g) => {
                       const isCollapsed = collapsedGroups.has(g.driver)
                       return (
-                        <React.Fragment key={`g-${g.driver}`}>
+                        <Fragment key={`g-${g.driver}`}>
                           <tr className="ad-group-row">
                             <td colSpan="9">
-                              <button
-                                className="ad-group-head"
-                                onClick={() => toggleGroup(g.driver)}
-                                aria-expanded={!isCollapsed}
-                                aria-controls={`group-${g.driver}`}
-                              >
+                              <button className="ad-group-head" onClick={() => toggleGroup(g.driver)} aria-expanded={!isCollapsed} aria-controls={`group-${g.driver}`}>
                                 <span className="ad-group-caret">{isCollapsed ? '▸' : '▾'}</span>
                                 <span className="ad-avatar sm" aria-hidden="true">{initials(g.driver)}</span>
                                 <span className="ad-group-name">{g.driver}</span>
@@ -1519,7 +1519,7 @@ export default function AdminDashboard() {
                             </td>
                           </tr>
                           {!isCollapsed && g.items.map((log) => renderRow(log))}
-                        </React.Fragment>
+                        </Fragment>
                       )
                     })
                   ) : (
@@ -1532,6 +1532,190 @@ export default function AdminDashboard() {
         </section>
       </main>
 
+      {/* ---------- DRIVER DETAIL DRAWER ---------- */}
+      {drawerDriver && drawerData && (
+        <>
+          <div className="ad-drawer-backdrop" onClick={() => setDrawerDriver(null)} />
+          <div className="ad-drawer">
+            <div className="ad-drawer-head">
+              <div className="ad-driver">
+                <span className="ad-avatar" aria-hidden="true">{initials(drawerDriver)}</span>
+                <div>
+                  <h2 style={{ margin: 0, fontSize: '18px' }}>{drawerDriver}</h2>
+                  <span style={{ fontSize: '13px', color: 'var(--muted)' }}>
+                    {drawerData.hours?.plate || 'No plate assigned'}
+                  </span>
+                </div>
+              </div>
+              <button className="ad-drawer-close" onClick={() => setDrawerDriver(null)}>✕</button>
+            </div>
+
+            <div className="ad-drawer-body">
+              {/* Mini Bar Chart (Last 7 Days) */}
+              <div className="ad-drawer-section">
+                <h3>Last 7 Days</h3>
+                <div className="ad-mini-chart">
+                  {/* Placeholder for chart logic - replace with actual queries for 7 day history */}
+                  {[1,2,3,4,5,6,7].map((d, i) => {
+                     // Mocking data for UI visual
+                     const mockHeight = Math.min(100, Math.max(20, Math.random() * 100));
+                     const isToday = i === 6;
+                     return (
+                       <div key={i} className="ad-chart-col">
+                         <div className="ad-chart-bar-bg">
+                           <div className="ad-chart-bar" style={{ height: `${mockHeight}%`, background: isToday ? 'var(--lime-bright)' : 'var(--lime-dark)' }} />
+                         </div>
+                         <span>{['M','T','W','T','F','S','S'][i]}</span>
+                       </div>
+                     )
+                  })}
+                </div>
+              </div>
+
+              {/* Timeline */}
+              <div className="ad-drawer-section">
+                <h3>Timeline ({new Date(selectedDate + 'T00:00:00').toLocaleDateString(undefined, { month: 'short', day: 'numeric' })})</h3>
+                <div className="ad-timeline">
+                  {drawerData.logs.length === 0 && <p style={{ color: 'var(--muted)' }}>No scans for this date.</p>}
+                  {drawerData.logs.map((log, i) => (
+                    <div key={log.id} className="ad-timeline-item">
+                      <div className="ad-timeline-marker-wrap">
+                        <div className={`ad-timeline-dot ${log.action_type}`} />
+                        {i !== drawerData.logs.length - 1 && <div className="ad-timeline-line" />}
+                      </div>
+                      <div className="ad-timeline-content">
+                        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+                          <strong style={{ fontSize: '14px', color: log.action_type === 'in' ? 'var(--lime)' : 'var(--red)' }}>
+                            {log.action_type === 'in' ? 'Time In' : 'Time Out'}
+                          </strong>
+                          <span style={{ fontSize: '13px', color: 'var(--muted)' }}>
+                            {new Date(log.created_at).toLocaleTimeString()}
+                          </span>
+                        </div>
+                        <div style={{ display: 'flex', gap: '12px', marginTop: '8px' }}>
+                           {log.photo_url && (
+                             <img src={log.photo_url} alt="Scan" style={{ width: 44, height: 44, borderRadius: 8, objectFit: 'cover' }} />
+                           )}
+                           <div style={{ fontSize: '12px', color: 'var(--muted)' }}>
+                             {renderLocationCell(log)}
+                           </div>
+                        </div>
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            </div>
+          </div>
+        </>
+      )}
+
+      {/* ---------- WARNING MODALS ---------- */}
+      {warningModal && (
+        <div className="ad-modal-backdrop" onClick={() => setWarningModal(null)}>
+          <div className="ad-modal" onClick={(e) => e.stopPropagation()} role="dialog" aria-modal="true" style={{ width: 'min(600px, 100%)' }}>
+            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '16px' }}>
+              <h3 style={{ margin: 0 }}>{warningModal.title}</h3>
+              <button onClick={() => setWarningModal(null)} style={{ background: 'none', border: 'none', fontSize: '20px', cursor: 'pointer', color: 'var(--muted)' }}>✕</button>
+            </div>
+            
+            <div style={{ maxHeight: '60vh', overflowY: 'auto' }}>
+              {warningModal.type === 'overdue' && (
+                <ul className="ad-geo-warn-list">
+                  {directorySummary.overdue.map((o) => (
+                    <li key={o.log?.id ?? o.driver} style={{ padding: '12px 0', borderBottom: '1px solid var(--line)' }}>
+                      <strong style={{ fontSize: '15px' }}>{o.driver}</strong><br/>
+                      <span style={{ color: 'var(--red)', fontWeight: 'bold' }}>{formatHours(o.hours)} on duty</span>
+                      {o.log?.created_at && <span style={{ color: 'var(--muted)', marginLeft: '8px' }}>· Clocked in at {new Date(o.log.created_at).toLocaleTimeString()}</span>}
+                    </li>
+                  ))}
+                </ul>
+              )}
+
+              {warningModal.type === 'missing' && (
+                <ul className="ad-geo-warn-list">
+                  {directorySummary.missing.map((d) => (
+                    <li key={d.id} style={{ padding: '12px 0', borderBottom: '1px solid var(--line)' }}>
+                      <strong style={{ fontSize: '15px' }}>{d.full_name}</strong><br/>
+                      <span style={{ color: 'var(--muted)', fontSize: '13px' }}>Roster Plate: {d.plate_number || 'None'}</span>
+                    </li>
+                  ))}
+                </ul>
+              )}
+
+              {warningModal.type === 'unmatched' && (
+                <ul className="ad-geo-warn-list">
+                  {directorySummary.unmatchedLogs.map((l) => (
+                    <li key={l.id} style={{ padding: '12px 0', borderBottom: '1px solid var(--line)' }}>
+                      <strong style={{ fontSize: '15px' }}>{l.driver_name}</strong> <span style={{ color: 'var(--muted)' }}>({l.plate_number})</span><br/>
+                      <span style={{ fontSize: '13px', color: 'var(--amber)' }}>This name is not in the directory.</span> <a href={l.photo_url} target="_blank" rel="noopener noreferrer" style={{ fontSize: '13px', color: 'var(--accent)' }}>View photo</a>
+                    </li>
+                  ))}
+                </ul>
+              )}
+
+              {warningModal.type === 'mismatch' && (
+                <ul className="ad-geo-warn-list">
+                  {directorySummary.plateMismatch.map((m, i) => (
+                    <li key={i} style={{ padding: '12px 0', borderBottom: '1px solid var(--line)' }}>
+                      <strong style={{ fontSize: '15px' }}>{m.driver}</strong><br/>
+                      <span style={{ color: 'var(--muted)', fontSize: '13px' }}>Roster Plate: <span style={{ fontWeight: 'bold' }}>{m.rosterPlate}</span> · Scanned: <span style={{ color: 'var(--red)', fontWeight: 'bold' }}>{m.scannedPlate}</span></span>
+                    </li>
+                  ))}
+                </ul>
+              )}
+
+              {warningModal.type === 'geofence' && (
+                <ul className="ad-geo-warn-list">
+                  {outsideGeofenceDrivers.map((c) => (
+                    <li key={c.log.id} style={{ padding: '12px 0', borderBottom: '1px solid var(--line)' }}>
+                      <strong style={{ fontSize: '15px' }}>{c.driver}</strong><br/>
+                      <span style={{ color: 'var(--red)', fontWeight: 'bold' }}>{c.distance}m away</span> · <a href={mapsLink(c.log.latitude, c.log.longitude)} target="_blank" rel="noopener noreferrer" style={{ color: 'var(--accent)' }}>View on Map</a>
+                    </li>
+                  ))}
+                </ul>
+              )}
+            </div>
+            <div className="ad-modal-actions" style={{ marginTop: '20px' }}>
+              <button className="ad-btn" onClick={() => setWarningModal(null)}>Close</button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* ---------- EDIT PLATE MODAL ---------- */}
+      {editingPlateDriver && (
+        <div className="ad-modal-backdrop" onClick={() => !editPlateBusy && setEditingPlateDriver(null)}>
+          <div className="ad-modal" onClick={(e) => e.stopPropagation()} role="dialog" aria-modal="true">
+            <h3>Change Assigned Plate</h3>
+            <p className="ad-modal-help">
+              Updating the plate here changes the driver's permanent roster. Future scans will expect this new plate.
+            </p>
+            <div className="ad-modal-field">
+              <label>Driver</label>
+              <div style={{ fontSize: '16px', fontWeight: 'bold', padding: '8px 0' }}>{editingPlateDriver.full_name}</div>
+            </div>
+            <div className="ad-modal-field">
+              <label>New Plate Number</label>
+              <input
+                type="text"
+                value={editPlateValue}
+                onChange={(e) => setEditPlateValue(e.target.value.toUpperCase())}
+                placeholder="e.g. ABC 1234"
+                disabled={editPlateBusy}
+                autoFocus
+              />
+            </div>
+            <div className="ad-modal-actions">
+              <button className="ad-btn" onClick={() => setEditingPlateDriver(null)} disabled={editPlateBusy}>Cancel</button>
+              <button className="ad-btn export" onClick={handleSavePlate} disabled={editPlateBusy}>
+                {editPlateBusy ? 'Saving…' : 'Save Plate'}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
       {/* ---------- Geofence editor modal ---------- */}
       {geoEditorOpen && (
         <div className="ad-modal-backdrop" onClick={() => setGeoEditorOpen(false)}>
@@ -1540,33 +1724,19 @@ export default function AdminDashboard() {
             <p className="ad-modal-help">Applied to new scans. Older records keep the geofence that was active when they were created.</p>
             <div className="ad-modal-field">
               <label>Latitude</label>
-              <input
-                type="number" step="any"
-                value={geoDraft.lat}
-                onChange={(e) => setGeoDraft({ ...geoDraft, lat: e.target.value })}
-              />
+              <input type="number" step="any" value={geoDraft.lat} onChange={(e) => setGeoDraft({ ...geoDraft, lat: e.target.value })} />
             </div>
             <div className="ad-modal-field">
               <label>Longitude</label>
-              <input
-                type="number" step="any"
-                value={geoDraft.lng}
-                onChange={(e) => setGeoDraft({ ...geoDraft, lng: e.target.value })}
-              />
+              <input type="number" step="any" value={geoDraft.lng} onChange={(e) => setGeoDraft({ ...geoDraft, lng: e.target.value })} />
             </div>
             <div className="ad-modal-field">
               <label>Radius (meters)</label>
-              <input
-                type="number" min="1"
-                value={geoDraft.radiusMeters}
-                onChange={(e) => setGeoDraft({ ...geoDraft, radiusMeters: e.target.value })}
-              />
+              <input type="number" min="1" value={geoDraft.radiusMeters} onChange={(e) => setGeoDraft({ ...geoDraft, radiusMeters: e.target.value })} />
             </div>
             <div className="ad-modal-actions">
               <button className="ad-btn" onClick={() => setGeoEditorOpen(false)}>Cancel</button>
-              <button className="ad-btn export" onClick={saveGeofence} disabled={geoBusy}>
-                {geoBusy ? 'Saving…' : 'Save'}
-              </button>
+              <button className="ad-btn export" onClick={saveGeofence} disabled={geoBusy}>{geoBusy ? 'Saving…' : 'Save'}</button>
             </div>
           </div>
         </div>
@@ -1575,52 +1745,20 @@ export default function AdminDashboard() {
       {/* ---------- CSV range export modal ---------- */}
       {exportOpen && (
         <div className="ad-modal-backdrop" onClick={() => !exportBusy && setExportOpen(false)}>
-          <div
-            className="ad-modal"
-            onClick={(e) => e.stopPropagation()}
-            role="dialog"
-            aria-modal="true"
-            aria-labelledby="export-title"
-          >
+          <div className="ad-modal" onClick={(e) => e.stopPropagation()} role="dialog" aria-modal="true" aria-labelledby="export-title">
             <h3 id="export-title">Export attendance by date range</h3>
-            <p className="ad-modal-help">
-              Records from both start and end dates are included. Times are grouped per driver within the range.
-            </p>
-
+            <p className="ad-modal-help">Records from both start and end dates are included. Times are grouped per driver within the range.</p>
             <div className="ad-modal-field">
               <label htmlFor="export-from">From</label>
-              <input
-                id="export-from"
-                type="date"
-                value={exportFrom}
-                max={exportTo || toDateInput()}
-                onChange={(e) => setExportFrom(e.target.value)}
-              />
+              <input id="export-from" type="date" value={exportFrom} max={exportTo || toDateInput()} onChange={(e) => setExportFrom(e.target.value)} />
             </div>
-
             <div className="ad-modal-field">
               <label htmlFor="export-to">To</label>
-              <input
-                id="export-to"
-                type="date"
-                value={exportTo}
-                min={exportFrom}
-                max={toDateInput()}
-                onChange={(e) => setExportTo(e.target.value)}
-              />
+              <input id="export-to" type="date" value={exportTo} min={exportFrom} max={toDateInput()} onChange={(e) => setExportTo(e.target.value)} />
             </div>
-
             <div className="ad-modal-actions">
-              <button className="ad-btn" onClick={() => setExportOpen(false)} disabled={exportBusy}>
-                Cancel
-              </button>
-              <button
-                className="ad-btn export"
-                onClick={() => runRangeExport(exportFrom, exportTo)}
-                disabled={exportBusy}
-              >
-                {exportBusy ? 'Exporting…' : 'Export range'}
-              </button>
+              <button className="ad-btn" onClick={() => setExportOpen(false)} disabled={exportBusy}>Cancel</button>
+              <button className="ad-btn export" onClick={() => runRangeExport(exportFrom, exportTo)} disabled={exportBusy}>{exportBusy ? 'Exporting…' : 'Export range'}</button>
             </div>
           </div>
         </div>
@@ -1629,73 +1767,25 @@ export default function AdminDashboard() {
       {/* ---------- PDF export modal ---------- */}
       {pdfOpen && (
         <div className="ad-modal-backdrop" onClick={() => !pdfBusy && setPdfOpen(false)}>
-          <div
-            className="ad-modal"
-            onClick={(e) => e.stopPropagation()}
-            role="dialog"
-            aria-modal="true"
-            aria-labelledby="pdf-title"
-          >
+          <div className="ad-modal" onClick={(e) => e.stopPropagation()} role="dialog" aria-modal="true" aria-labelledby="pdf-title">
             <h3 id="pdf-title">Export attendance as PDF</h3>
-            <p className="ad-modal-help">
-              Photos are embedded in the PDF. Both start and end dates are included.
-            </p>
-
+            <p className="ad-modal-help">Photos are embedded in the PDF. Both start and end dates are included.</p>
             <div className="ad-modal-field">
               <label htmlFor="pdf-from">From</label>
-              <input
-                id="pdf-from"
-                type="date"
-                value={pdfFrom}
-                max={pdfTo || toDateInput()}
-                onChange={(e) => setPdfFrom(e.target.value)}
-                disabled={pdfBusy}
-              />
+              <input id="pdf-from" type="date" value={pdfFrom} max={pdfTo || toDateInput()} onChange={(e) => setPdfFrom(e.target.value)} disabled={pdfBusy} />
             </div>
-
             <div className="ad-modal-field">
               <label htmlFor="pdf-to">To</label>
-              <input
-                id="pdf-to"
-                type="date"
-                value={pdfTo}
-                min={pdfFrom}
-                max={toDateInput()}
-                onChange={(e) => setPdfTo(e.target.value)}
-                disabled={pdfBusy}
-              />
+              <input id="pdf-to" type="date" value={pdfTo} min={pdfFrom} max={toDateInput()} onChange={(e) => setPdfTo(e.target.value)} disabled={pdfBusy} />
             </div>
-
             <div className="ad-modal-field" style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
-              <input
-                id="pdf-photos"
-                type="checkbox"
-                checked={pdfIncludePhotos}
-                onChange={(e) => setPdfIncludePhotos(e.target.checked)}
-                disabled={pdfBusy}
-              />
-              <label htmlFor="pdf-photos" style={{ margin: 0 }}>
-                Include photos (slower, larger file)
-              </label>
+              <input id="pdf-photos" type="checkbox" checked={pdfIncludePhotos} onChange={(e) => setPdfIncludePhotos(e.target.checked)} disabled={pdfBusy} />
+              <label htmlFor="pdf-photos" style={{ margin: 0 }}>Include photos (slower, larger file)</label>
             </div>
-
-            {pdfBusy && pdfProgress.total > 0 && (
-              <p className="ad-modal-help" style={{ marginTop: 0 }}>
-                Loading photos… {pdfProgress.done} / {pdfProgress.total}
-              </p>
-            )}
-
+            {pdfBusy && pdfProgress.total > 0 && <p className="ad-modal-help" style={{ marginTop: 0 }}>Loading photos… {pdfProgress.done} / {pdfProgress.total}</p>}
             <div className="ad-modal-actions">
-              <button className="ad-btn" onClick={() => setPdfOpen(false)} disabled={pdfBusy}>
-                Cancel
-              </button>
-              <button
-                className="ad-btn export"
-                onClick={() => runPdfExport(pdfFrom, pdfTo, pdfIncludePhotos)}
-                disabled={pdfBusy}
-              >
-                {pdfBusy ? 'Building PDF…' : 'Export PDF'}
-              </button>
+              <button className="ad-btn" onClick={() => setPdfOpen(false)} disabled={pdfBusy}>Cancel</button>
+              <button className="ad-btn export" onClick={() => runPdfExport(pdfFrom, pdfTo, pdfIncludePhotos)} disabled={pdfBusy}>{pdfBusy ? 'Building PDF…' : 'Export PDF'}</button>
             </div>
           </div>
         </div>
@@ -1703,92 +1793,26 @@ export default function AdminDashboard() {
 
       {/* ---------- DELETE range modal ---------- */}
       {deleteRangeOpen && (
-        <div
-          className="ad-modal-backdrop"
-          onClick={() => !deleteBusy && setDeleteRangeOpen(false)}
-        >
-          <div
-            className="ad-modal"
-            onClick={(e) => e.stopPropagation()}
-            role="dialog"
-            aria-modal="true"
-            aria-labelledby="delete-range-title"
-          >
+        <div className="ad-modal-backdrop" onClick={() => !deleteBusy && setDeleteRangeOpen(false)}>
+          <div className="ad-modal" onClick={(e) => e.stopPropagation()} role="dialog" aria-modal="true" aria-labelledby="delete-range-title">
             <h3 id="delete-range-title">Delete attendance by date range</h3>
-            <p className="ad-modal-help">
-              Records from both start and end dates are included. This action is{' '}
-              <b>permanent</b> and cannot be undone.
-            </p>
-
+            <p className="ad-modal-help">Records from both start and end dates are included. This action is <b>permanent</b> and cannot be undone.</p>
             <div className="ad-modal-field">
               <label htmlFor="delete-from">From</label>
-              <input
-                id="delete-from"
-                type="date"
-                value={deleteFrom}
-                max={deleteTo || toDateInput()}
-                onChange={(e) => {
-                  setDeleteFrom(e.target.value)
-                  setDeleteCount(null)
-                }}
-                disabled={deleteBusy}
-              />
+              <input id="delete-from" type="date" value={deleteFrom} max={deleteTo || toDateInput()} onChange={(e) => { setDeleteFrom(e.target.value); setDeleteCount(null) }} disabled={deleteBusy} />
             </div>
-
             <div className="ad-modal-field">
               <label htmlFor="delete-to">To</label>
-              <input
-                id="delete-to"
-                type="date"
-                value={deleteTo}
-                min={deleteFrom}
-                max={toDateInput()}
-                onChange={(e) => {
-                  setDeleteTo(e.target.value)
-                  setDeleteCount(null)
-                }}
-                disabled={deleteBusy}
-              />
+              <input id="delete-to" type="date" value={deleteTo} min={deleteFrom} max={toDateInput()} onChange={(e) => { setDeleteTo(e.target.value); setDeleteCount(null) }} disabled={deleteBusy} />
             </div>
-
             <div className="ad-modal-field-row">
-              <button
-                className="ad-btn"
-                onClick={() => previewRangeDelete(deleteFrom, deleteTo)}
-                disabled={deleteBusy || deletePreviewBusy}
-              >
-                {deletePreviewBusy ? 'Counting…' : 'Preview count'}
-              </button>
-              {deleteCount !== null && (
-                <span className="ad-modal-count">
-                  {deleteCount === 0
-                    ? 'No records in range.'
-                    : `${deleteCount} record(s) will be deleted.`}
-                </span>
-              )}
+              <button className="ad-btn" onClick={() => previewRangeDelete(deleteFrom, deleteTo)} disabled={deleteBusy || deletePreviewBusy}>{deletePreviewBusy ? 'Counting…' : 'Preview count'}</button>
+              {deleteCount !== null && <span className="ad-modal-count">{deleteCount === 0 ? 'No records in range.' : `${deleteCount} record(s) will be deleted.`}</span>}
             </div>
-
-            {deleteBusy && deleteProgress.total > 0 && (
-              <p className="ad-modal-help" style={{ marginTop: 0 }}>
-                Deleting… {deleteProgress.done} / {deleteProgress.total}
-              </p>
-            )}
-
+            {deleteBusy && deleteProgress.total > 0 && <p className="ad-modal-help" style={{ marginTop: 0 }}>Deleting… {deleteProgress.done} / {deleteProgress.total}</p>}
             <div className="ad-modal-actions">
-              <button
-                className="ad-btn"
-                onClick={() => setDeleteRangeOpen(false)}
-                disabled={deleteBusy}
-              >
-                Cancel
-              </button>
-              <button
-                className="ad-btn danger"
-                onClick={() => runRangeDelete(deleteFrom, deleteTo)}
-                disabled={deleteBusy || deleteCount === 0}
-              >
-                {deleteBusy ? 'Deleting…' : 'Delete range'}
-              </button>
+              <button className="ad-btn" onClick={() => setDeleteRangeOpen(false)} disabled={deleteBusy}>Cancel</button>
+              <button className="ad-btn danger" onClick={() => runRangeDelete(deleteFrom, deleteTo)} disabled={deleteBusy || deleteCount === 0}>{deleteBusy ? 'Deleting…' : 'Delete range'}</button>
             </div>
           </div>
         </div>
