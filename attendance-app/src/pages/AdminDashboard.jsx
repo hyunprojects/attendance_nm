@@ -267,6 +267,17 @@ export default function AdminDashboard() {
   const [deleteCount, setDeleteCount] = useState(null)
   const [deletePreviewBusy, setDeletePreviewBusy] = useState(false)
 
+  // ========== DRIVER MANAGEMENT ==========
+  const [allDrivers, setAllDrivers] = useState([])
+  const [driversPanelOpen, setDriversPanelOpen] = useState(false)
+  const [driverToDelete, setDriverToDelete] = useState(null)
+  const [driverDeleteBusy, setDriverDeleteBusy] = useState(false)
+  const [newDriverOpen, setNewDriverOpen] = useState(false)
+  const [newDriverName, setNewDriverName] = useState('')
+  const [newDriverPlate, setNewDriverPlate] = useState('')
+  const [newDriverBusy, setNewDriverBusy] = useState(false)
+  // ======================================
+
   const navigate = useNavigate()
 
   const { toasts, push: toast, dismiss: dismissToast } = useToasts()
@@ -334,14 +345,35 @@ export default function AdminDashboard() {
 
   useEffect(() => { fetchDrivers() }, [fetchDrivers])
 
+  // ========== Load ALL drivers (active + inactive) for management ==========
+  const fetchAllDrivers = useCallback(async () => {
+    const { data, error } = await supabase
+      .from('drivers')
+      .select('id, full_name, plate_number, active')
+      .order('active', { ascending: false })
+      .order('full_name', { ascending: true })
+    if (error) {
+      console.warn('all drivers load failed:', error.message)
+      setAllDrivers([])
+    } else {
+      setAllDrivers(data ?? [])
+    }
+  }, [])
+
+  useEffect(() => { fetchAllDrivers() }, [fetchAllDrivers])
+  // ======================================================================
+
   // Keep roster in sync
   useEffect(() => {
     const channel = supabase
       .channel('realtime-drivers')
-      .on('postgres_changes', { event: '*', schema: 'public', table: 'drivers' }, () => fetchDrivers())
+      .on('postgres_changes', { event: '*', schema: 'public', table: 'drivers' }, () => {
+        fetchDrivers()
+        fetchAllDrivers()
+      })
       .subscribe()
     return () => { supabase.removeChannel(channel) }
-  }, [fetchDrivers])
+  }, [fetchDrivers, fetchAllDrivers])
 
   // ---------- Load logs for selected date ----------
   const fetchLogs = useCallback(async () => {
@@ -488,8 +520,82 @@ export default function AdminDashboard() {
       toast('Plate updated successfully.', 'success')
       setEditingPlateDriver(null)
       fetchDrivers()
+      fetchAllDrivers()
     }
   }
+
+  // ========== DRIVER MANAGEMENT HANDLERS ==========
+  const handleAddDriver = async () => {
+    const name = newDriverName.trim()
+    if (!name) { toast('Driver name is required.', 'error'); return }
+
+    setNewDriverBusy(true)
+    const { error } = await supabase
+      .from('drivers')
+      .insert({
+        full_name: name.toUpperCase(),
+        plate_number: newDriverPlate.trim().toUpperCase(),
+        active: true,
+      })
+    setNewDriverBusy(false)
+
+    if (error) {
+      toast('Failed to add driver: ' + error.message, 'error')
+      return
+    }
+    toast(`${name} added to roster.`, 'success')
+    setNewDriverOpen(false)
+    setNewDriverName('')
+    setNewDriverPlate('')
+  }
+
+  const handleDeactivateDriver = async () => {
+    if (!driverToDelete) return
+    setDriverDeleteBusy(true)
+    const { error } = await supabase
+      .from('drivers')
+      .update({ active: false })
+      .eq('id', driverToDelete.id)
+    setDriverDeleteBusy(false)
+
+    if (error) {
+      toast('Failed to deactivate: ' + error.message, 'error')
+      return
+    }
+    toast(`${driverToDelete.full_name} marked as resigned.`, 'success')
+    setDriverToDelete(null)
+  }
+
+  const handleHardDeleteDriver = async () => {
+    if (!driverToDelete) return
+    if (!window.confirm(
+      `Permanently delete ${driverToDelete.full_name} from the roster?\n\n` +
+      `Their attendance history will be kept (scans reference the name, not the id).`
+    )) return
+    setDriverDeleteBusy(true)
+    const { error } = await supabase
+      .from('drivers')
+      .delete()
+      .eq('id', driverToDelete.id)
+    setDriverDeleteBusy(false)
+
+    if (error) {
+      toast('Failed to delete: ' + error.message, 'error')
+      return
+    }
+    toast(`${driverToDelete.full_name} removed from roster.`, 'success')
+    setDriverToDelete(null)
+  }
+
+  const handleReactivateDriver = async (driver) => {
+    const { error } = await supabase
+      .from('drivers')
+      .update({ active: true })
+      .eq('id', driver.id)
+    if (error) toast('Failed to reactivate: ' + error.message, 'error')
+    else toast(`${driver.full_name} reactivated.`, 'success')
+  }
+  // =================================================
 
   const stats = useMemo(() => {
     const timeIn = logs.filter((l) => l.action_type === 'in').length
@@ -1256,7 +1362,11 @@ export default function AdminDashboard() {
         <nav className="ad-nav">
           <button className="active" aria-current="page" onClick={closeMenu}>▦ Attendance</button>
           <button disabled>₱ Revenue</button>
-          <button disabled className="ad-nav-with-badge">
+          <button
+            className="ad-nav-with-badge"
+            onClick={() => { setDriversPanelOpen(true); closeMenu() }}
+            aria-haspopup="dialog"
+          >
             <span>🚕 Drivers</span>
             {driversBadge > 0 && (
               <span className="ad-nav-badge" title={`${hoursSummary.onDuty} on duty · ${anomalies.size} anomalies`}>
@@ -1555,15 +1665,13 @@ export default function AdminDashboard() {
               <div className="ad-drawer-section">
                 <h3>Last 7 Days</h3>
                 <div className="ad-mini-chart">
-                  {/* Placeholder for chart logic - replace with actual queries for 7 day history */}
                   {[1,2,3,4,5,6,7].map((d, i) => {
-                     // Mocking data for UI visual
                      const mockHeight = Math.min(100, Math.max(20, Math.random() * 100));
-                     const isToday = i === 6;
+                     const isTodayCol = i === 6;
                      return (
                        <div key={i} className="ad-chart-col">
                          <div className="ad-chart-bar-bg">
-                           <div className="ad-chart-bar" style={{ height: `${mockHeight}%`, background: isToday ? 'var(--lime-bright)' : 'var(--lime-dark)' }} />
+                           <div className="ad-chart-bar" style={{ height: `${mockHeight}%`, background: isTodayCol ? 'var(--lime-bright)' : 'var(--lime-dark)' }} />
                          </div>
                          <span>{['M','T','W','T','F','S','S'][i]}</span>
                        </div>
@@ -1813,6 +1921,177 @@ export default function AdminDashboard() {
             <div className="ad-modal-actions">
               <button className="ad-btn" onClick={() => setDeleteRangeOpen(false)} disabled={deleteBusy}>Cancel</button>
               <button className="ad-btn danger" onClick={() => runRangeDelete(deleteFrom, deleteTo)} disabled={deleteBusy || deleteCount === 0}>{deleteBusy ? 'Deleting…' : 'Delete range'}</button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* ========== DRIVER ROSTER MODAL ========== */}
+      {driversPanelOpen && (
+        <div className="ad-modal-backdrop" onClick={() => setDriversPanelOpen(false)}>
+          <div
+            className="ad-modal"
+            onClick={(e) => e.stopPropagation()}
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="drivers-title"
+            style={{ width: 'min(640px, 100%)' }}
+          >
+            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+              <h3 id="drivers-title">Driver roster</h3>
+              <button
+                onClick={() => setDriversPanelOpen(false)}
+                style={{ background: 'none', border: 'none', fontSize: '20px', cursor: 'pointer', color: 'var(--muted)' }}
+                aria-label="Close"
+              >✕</button>
+            </div>
+
+            <p className="ad-modal-help">
+              Active drivers appear in reconciliation. Resigned drivers are kept greyed-out so their
+              history stays intact.
+            </p>
+
+            <div style={{ display: 'flex', justifyContent: 'flex-end' }}>
+              <button className="ad-btn export" onClick={() => setNewDriverOpen(true)}>
+                ＋ Add driver
+              </button>
+            </div>
+
+            <div style={{ maxHeight: '55vh', overflowY: 'auto', marginTop: 4 }}>
+              {allDrivers.length === 0 ? (
+                <p className="ad-empty">No drivers in roster yet.</p>
+              ) : (
+                <ul className="ad-roster-list">
+                  {allDrivers.map((d) => (
+                    <li key={d.id} className={d.active ? '' : 'inactive'}>
+                      <span className="ad-avatar sm" aria-hidden="true">
+                        {initials(d.full_name)}
+                      </span>
+                      <div className="ad-roster-meta">
+                        <div className="ad-roster-name">
+                          {d.full_name}
+                          {!d.active && <span className="ad-resigned-badge">RESIGNED</span>}
+                        </div>
+                        <div className="ad-roster-plate">
+                          {d.plate_number || 'No plate assigned'}
+                        </div>
+                      </div>
+                      {canDelete && (
+                        d.active ? (
+                          <button
+                            className="ad-btn danger"
+                            onClick={() => setDriverToDelete(d)}
+                            title="Mark this driver as resigned"
+                          >
+                            Deactivate
+                          </button>
+                        ) : (
+                          <button
+                            className="ad-btn"
+                            onClick={() => handleReactivateDriver(d)}
+                            title="Return to active roster"
+                          >
+                            Reactivate
+                          </button>
+                        )
+                      )}
+                    </li>
+                  ))}
+                </ul>
+              )}
+            </div>
+
+            <div className="ad-modal-actions">
+              <button className="ad-btn" onClick={() => setDriversPanelOpen(false)}>Close</button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* ========== ADD DRIVER MODAL ========== */}
+      {newDriverOpen && (
+        <div className="ad-modal-backdrop" onClick={() => !newDriverBusy && setNewDriverOpen(false)}>
+          <div className="ad-modal" onClick={(e) => e.stopPropagation()} role="dialog" aria-modal="true">
+            <h3>Add driver</h3>
+            <p className="ad-modal-help">
+              Name must match the name the driver will scan with. Plates are uppercase, no dashes required.
+            </p>
+            <div className="ad-modal-field">
+              <label htmlFor="nd-name">Full name</label>
+              <input
+                id="nd-name"
+                type="text"
+                value={newDriverName}
+                onChange={(e) => setNewDriverName(e.target.value.toUpperCase())}
+                placeholder="e.g. JUAN DELA CRUZ"
+                disabled={newDriverBusy}
+                autoFocus
+              />
+            </div>
+            <div className="ad-modal-field">
+              <label htmlFor="nd-plate">Plate number</label>
+              <input
+                id="nd-plate"
+                type="text"
+                value={newDriverPlate}
+                onChange={(e) => setNewDriverPlate(e.target.value.toUpperCase())}
+                placeholder="e.g. ABC 1234"
+                disabled={newDriverBusy}
+              />
+            </div>
+            <div className="ad-modal-actions">
+              <button
+                className="ad-btn"
+                onClick={() => { setNewDriverOpen(false); setNewDriverName(''); setNewDriverPlate('') }}
+                disabled={newDriverBusy}
+              >
+                Cancel
+              </button>
+              <button
+                className="ad-btn export"
+                onClick={handleAddDriver}
+                disabled={newDriverBusy || !newDriverName.trim()}
+              >
+                {newDriverBusy ? 'Adding…' : 'Add driver'}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* ========== DEACTIVATE / DELETE DRIVER MODAL ========== */}
+      {driverToDelete && (
+        <div className="ad-modal-backdrop" onClick={() => !driverDeleteBusy && setDriverToDelete(null)}>
+          <div className="ad-modal" onClick={(e) => e.stopPropagation()} role="dialog" aria-modal="true">
+            <h3>Remove {driverToDelete.full_name}?</h3>
+            <p className="ad-modal-help">
+              <b>Deactivate</b> is the safe option — the driver disappears from today's reconciliation but their
+              attendance history is preserved. <b>Permanently delete</b> only removes the roster entry;
+              past scans still show the driver's name.
+            </p>
+            <div className="ad-modal-actions" style={{ flexWrap: 'wrap' }}>
+              <button
+                className="ad-btn"
+                onClick={() => setDriverToDelete(null)}
+                disabled={driverDeleteBusy}
+              >
+                Cancel
+              </button>
+              <button
+                className="ad-btn danger"
+                onClick={handleHardDeleteDriver}
+                disabled={driverDeleteBusy}
+                title="Remove from roster only"
+              >
+                Permanently delete
+              </button>
+              <button
+                className="ad-btn export"
+                onClick={handleDeactivateDriver}
+                disabled={driverDeleteBusy}
+              >
+                {driverDeleteBusy ? 'Saving…' : 'Deactivate (recommended)'}
+              </button>
             </div>
           </div>
         </div>

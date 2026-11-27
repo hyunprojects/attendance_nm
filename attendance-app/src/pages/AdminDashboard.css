@@ -526,3 +526,27 @@
   flex: 1;
   padding-bottom: 24px;
 }
+
+/* ---------- Driver roster list (used in Driver Management modal) ---------- */
+.ad-roster-list { list-style: none; margin: 0; padding: 0; }
+.ad-roster-list li {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 12px 0;
+  border-bottom: 1px solid var(--line);
+}
+.ad-roster-list li.inactive { opacity: .55; }
+.ad-roster-meta { flex: 1; min-width: 0; }
+.ad-roster-name { font-weight: 600; overflow-wrap: anywhere; }
+.ad-roster-plate { font-size: 12px; color: var(--muted); }
+.ad-resigned-badge {
+  margin-left: 8px;
+  font-size: 10px;
+  font-weight: 700;
+  letter-spacing: .5px;
+  padding: 2px 8px;
+  border-radius: 999px;
+  background: rgba(229,83,75,.12);
+  color: var(--red);
+}
