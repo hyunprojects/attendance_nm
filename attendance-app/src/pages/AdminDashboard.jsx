@@ -280,6 +280,20 @@ export default function AdminDashboard() {
 
   const navigate = useNavigate()
 
+  const [phones, setPhones] = useState({})
+
+  useEffect(() => {
+    supabase.from('driver_contacts').select('full_name, phone').then(({ data, error }) => {
+      if (error) console.warn('contacts load failed:', error.message)
+      else setPhones(Object.fromEntries(data.map((c) => [normalizeName(c.full_name), c.phone])))
+    })
+  }, [])
+
+  const renderPhone = (name) => {
+    const phone = phones[normalizeName(name)]
+    return phone ? <a href={`tel:${phone}`} style={{ fontSize: 12, color: 'var(--muted)' }}>📞 {phone}</a> : null
+  }
+
   const { toasts, push: toast, dismiss: dismissToast } = useToasts()
   const sidebarRef = useRef(null)
   const burgerRef = useRef(null)
@@ -1252,6 +1266,7 @@ export default function AdminDashboard() {
             >
               {log.driver_name}
             </button>
+            {renderPhone(log.driver_name)}
             {log.auto_closed && (
               <span className="ad-auto-badge" title="Legacy forced clock-out. Safe to delete to restore active hours.">AUTO-BUG</span>
             )}
@@ -1652,6 +1667,7 @@ export default function AdminDashboard() {
                 <span className="ad-avatar" aria-hidden="true">{initials(drawerDriver)}</span>
                 <div>
                   <h2 style={{ margin: 0, fontSize: '18px' }}>{drawerDriver}</h2>
+                  <div>{renderPhone(drawerDriver)}</div>
                   <span style={{ fontSize: '13px', color: 'var(--muted)' }}>
                     {drawerData.hours?.plate || 'No plate assigned'}
                   </span>

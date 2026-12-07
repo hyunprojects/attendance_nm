@@ -1,0 +1,32 @@
+/* Christmas theme: delete the import in App.jsx to remove it */
+body .lg-shell, body .nm-shell {
+  background: radial-gradient(circle, rgba(255,255,255,.55) 2px, transparent 3px) 0 0 / 70px 70px,
+    linear-gradient(160deg, #8f1d2c, #5c0f1d 55%, #0f3d2a);
+}
+body .lg-card, body .nm-card { background: rgba(60,10,20,.82); border: 3px solid #f4d58d; }
+body .lg-card::before, body .nm-card::before { background: #f4d58d; box-shadow: 0 0 24px 7px rgba(244,213,141,.5); }
+body .lg-title, body .nm-title, body .nm-wordmark { color: #fff4dc; }
+body .lg-subtitle, body .nm-subtitle, body .lg-footer, body .nm-footer,
+body .lg-field-body > label, body .nm-field-body > label { color: #f2c9c9; }
+body .lg-field, body .nm-field { background: rgba(255,255,255,.1); border-color: rgba(255,255,255,.25); }
+body .lg-field input:-webkit-autofill { box-shadow: 0 0 0 100px #5c1a28 inset; }
+body .lg-submit { background: linear-gradient(180deg, #ffe3a3, #e9b44c); color: #4a0d16; }
+body .lg-logo, body .nm-logo { position: relative; overflow: visible; background: #1f6b45; }
+
+body .ad-shell {
+  --bg: #f2b8bd; --soft: #fff1f1; --line: #f3dada; --lime: #1f7a4d; --lime-bright: #6fd39a;
+  --lime-dark: #f6d4d6; --ink: #6e1423;
+  background: radial-gradient(circle, rgba(255,255,255,.8) 2px, transparent 3px) 0 0 / 80px 80px, var(--bg);
+}
+body .ad-hero { background: linear-gradient(135deg, #ffe3e3, #f7a8ae); }
+body .ad-hero-text h1::after { content: ' 🎄'; }
+body .ad-card, body .ad-hours-chip { border-top: 3px solid #fff; }
+body .ad-brand-mark, body .ad-user, body .ad-nav button.active { background: #8f2233; }
+
+/* Santa hats */
+body .ad-avatar { position: relative; }
+body .lg-logo::after, body .nm-logo::after, body .ad-avatar::after, body .ad-brand-mark::after {
+  content: ''; position: absolute; width: 85%; aspect-ratio: 200 / 130; top: -38%; right: -22%;
+  transform: rotate(14deg); pointer-events: none; background: url('data:image/svg+xml,%3Csvg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 200 130"%3E%3Cpath d="M30 105C45 35 100 0 150 25q30 18 32 65l-22-2q-5-30-20-30l30 47z" fill="%23d62828"/%3E%3Crect x="18" y="98" width="164" height="28" rx="14" fill="white"/%3E%3Ccircle cx="173" cy="92" r="17" fill="white"/%3E%3C/svg%3E') center / contain no-repeat;
+}
+body .ad-brand-mark { position: relative; }

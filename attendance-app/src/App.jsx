@@ -3,6 +3,13 @@ import { BrowserRouter, Routes, Route, Navigate } from 'react-router-dom'
 import { supabase } from './supabaseClient'
 import Login from './pages/Login'
 import AdminDashboard from './pages/AdminDashboard'
+import './christmas.css'
+
+const HAT = 'data:image/svg+xml;charset=utf-8,' + encodeURIComponent(
+  '<svg xmlns="http://www.w3.org/2000/svg" width="200" height="130" viewBox="0 0 200 130">' +
+  '<path d="M30 105C45 35 100 0 150 25q30 18 32 65l-22-2q-5-30-20-30l30 47z" fill="#d62828"/>' +
+  '<rect x="18" y="98" width="164" height="28" rx="14" fill="#fff"/>' +
+  '<circle cx="173" cy="92" r="17" fill="#fff"/></svg>')
 
 // The account that stays signed in on the depot laptop
 const KIOSK_EMAIL = 'kiosk@nemintsco.com'
@@ -53,6 +60,7 @@ function CameraCapture({ type, onConfirm, onCancel }) {
   const videoRef = useRef(null)
   const [error, setError] = useState('')
   const [ready, setReady] = useState(false)
+  const hatRef = useRef(null)
 
   useEffect(() => {
     let stream = null
@@ -87,23 +95,34 @@ function CameraCapture({ type, onConfirm, onCancel }) {
   const takePhoto = () => {
     const v = videoRef.current
     if (!v || !v.videoWidth) return
-    const scale = Math.min(1, 960 / v.videoWidth)
+    // Crop to 4:3 so the saved photo matches the preview
+    const sw = Math.min(v.videoWidth, (v.videoHeight * 4) / 3)
+    const sh = (sw * 3) / 4
     const canvas = document.createElement('canvas')
-    canvas.width = Math.round(v.videoWidth * scale)
-    canvas.height = Math.round(v.videoHeight * scale)
-    canvas.getContext('2d').drawImage(v, 0, 0, canvas.width, canvas.height)
+    canvas.width = 960
+    canvas.height = 720
+    const ctx = canvas.getContext('2d')
+    ctx.drawImage(v, (v.videoWidth - sw) / 2, (v.videoHeight - sh) / 2, sw, sh, 0, 0, 960, 720)
+    const hat = hatRef.current
+    if (hat?.complete) ctx.drawImage(hat, 268.8, 14.4, 422.4, 274.56)
+    ctx.strokeStyle = '#d62828'
+    ctx.lineWidth = 20
+    ctx.strokeRect(10, 10, 940, 700)
     canvas.toBlob((blob) => { if (blob) onConfirm(blob) }, 'image/jpeg', 0.8)
   }
 
   return (
     <div className="nm-cam-backdrop" role="dialog" aria-modal="true" aria-label="Take a photo">
       <div className="nm-cam">
-        <h2 className="nm-cam-title">Look at the camera to TIME {type.toUpperCase()}</h2>
-        <div className="nm-cam-frame" style={{ aspectRatio: '4 / 3' }}>
+        <h2 className="nm-cam-title">🎄 Fit your head under the hat to TIME {type.toUpperCase()}</h2>
+        <div className="nm-cam-frame" style={{ aspectRatio: '4 / 3', position: 'relative', border: '6px solid #d62828' }}>
           {error ? (
             <p className="nm-cam-error">{error}</p>
           ) : (
             <video ref={videoRef} playsInline muted className="mirror" onLoadedMetadata={() => setReady(true)} />
+          )}
+          {!error && (
+            <img ref={hatRef} src={HAT} alt="" style={{ position: 'absolute', left: '28%', top: '2%', width: '44%', pointerEvents: 'none' }} />
           )}
         </div>
         <div className="nm-cam-actions">
