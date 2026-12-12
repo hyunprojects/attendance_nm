@@ -13,6 +13,8 @@ const HAT = 'data:image/svg+xml;charset=utf-8,' + encodeURIComponent(
 
 // The account that stays signed in on the depot laptop
 const KIOSK_EMAIL = 'kiosk@nemintsco.com'
+// Security guard account: sees the admin dashboard in read-only mode
+const GUARD_EMAIL = 'guard@nemintsco.com'
 const IDLE_RESET_MS = 30000
 const MESSAGE_MS = 6000
 
@@ -307,15 +309,28 @@ export default function App() {
   }, [])
 
   if (session === undefined) return null
-  const isKiosk = session?.user?.email === KIOSK_EMAIL
+  const email = session?.user?.email
+  const isKiosk = email === KIOSK_EMAIL
+  const isGuard = email === GUARD_EMAIL
 
   return (
     <BrowserRouter>
       <Routes>
-        <Route path="/" element={isKiosk ? <Kiosk /> : <NotSetUp />} />
+        <Route
+          path="/"
+          element={
+            isKiosk ? <Kiosk />
+            : isGuard ? <Navigate to="/admin" replace />
+            : <NotSetUp />
+          }
+        />
         <Route
           path="/admin"
-          element={isKiosk ? <Navigate to="/" replace /> : session ? <AdminDashboard /> : <Login />}
+          element={
+            isKiosk ? <Navigate to="/" replace />
+            : session ? <AdminDashboard />
+            : <Login />
+          }
         />
         {/* Old QR link */}
         <Route path="/scan" element={<Navigate to="/" replace />} />

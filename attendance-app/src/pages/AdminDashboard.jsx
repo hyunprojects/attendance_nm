@@ -313,7 +313,9 @@ export default function AdminDashboard() {
     })
   }, [])
 
+  // Only the admin can delete or edit. Everyone else (e.g. the guard) is read-only.
   const canDelete = currentUserEmail === ADMIN_EMAIL
+  const canEdit = currentUserEmail === ADMIN_EMAIL
 
   useEffect(() => {
     const id = setInterval(() => setTick((t) => t + 1), 30000)
@@ -517,6 +519,7 @@ export default function AdminDashboard() {
   }
 
   const handleSavePlate = async () => {
+    if (!canEdit) return
     if (!editingPlateDriver.id) {
       toast('This driver is not in the active roster.', 'error')
       return
@@ -540,6 +543,7 @@ export default function AdminDashboard() {
 
   // ========== DRIVER MANAGEMENT HANDLERS ==========
   const handleAddDriver = async () => {
+    if (!canEdit) return
     const name = newDriverName.trim()
     if (!name) { toast('Driver name is required.', 'error'); return }
 
@@ -564,6 +568,7 @@ export default function AdminDashboard() {
   }
 
   const handleDeactivateDriver = async () => {
+    if (!canEdit) return
     if (!driverToDelete) return
     setDriverDeleteBusy(true)
     const { error } = await supabase
@@ -581,6 +586,7 @@ export default function AdminDashboard() {
   }
 
   const handleHardDeleteDriver = async () => {
+    if (!canEdit) return
     if (!driverToDelete) return
     if (!window.confirm(
       `Permanently delete ${driverToDelete.full_name} from the roster?\n\n` +
@@ -602,6 +608,7 @@ export default function AdminDashboard() {
   }
 
   const handleReactivateDriver = async (driver) => {
+    if (!canEdit) return
     const { error } = await supabase
       .from('drivers')
       .update({ active: true })
@@ -1051,6 +1058,7 @@ export default function AdminDashboard() {
 
   // ---------- Save geofence ----------
   const saveGeofence = async () => {
+    if (!canEdit) return
     setGeoBusy(true)
     const { error } = await supabase
       .from('geofence_settings')
@@ -1280,7 +1288,7 @@ export default function AdminDashboard() {
         <td data-label="Plate">
           <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
             <span>{log.plate_number}</span>
-            {canDelete && (
+            {canEdit && (
               <button 
                 onClick={() => handleOpenPlateEdit(log.driver_name, log.plate_number)}
                 title="Edit driver's assigned plate"
@@ -1370,8 +1378,8 @@ export default function AdminDashboard() {
           <span>NEMINTSCO</span>
         </div>
         <div className="ad-user">
-          <div className="ad-avatar" aria-hidden="true">AD</div>
-          <span>Admin</span>
+          <div className="ad-avatar" aria-hidden="true">{canEdit ? 'AD' : 'SG'}</div>
+          <span>{canEdit ? 'Admin' : 'Security'}</span>
         </div>
         <p className="ad-nav-label">DASHBOARDS</p>
         <nav className="ad-nav">
@@ -1522,9 +1530,11 @@ export default function AdminDashboard() {
           <div className="ad-hours-chip"><span className="label">Anomalies</span><strong className="red">{anomalies.size}</strong></div>
           <div className="ad-hours-chip ad-geo-config">
             <span className="label">Geofence · {geofence.radiusMeters}m</span>
-            <div className="ad-geo-config-actions">
-              <button className="ad-btn" onClick={() => { setGeoDraft(geofence); setGeoEditorOpen(true) }} title="Edit geofence center and radius">⚙ Edit geofence</button>
-            </div>
+            {canEdit && (
+              <div className="ad-geo-config-actions">
+                <button className="ad-btn" onClick={() => { setGeoDraft(geofence); setGeoEditorOpen(true) }} title="Edit geofence center and radius">⚙ Edit geofence</button>
+              </div>
+            )}
           </div>
         </section>
 
@@ -1808,7 +1818,7 @@ export default function AdminDashboard() {
       )}
 
       {/* ---------- EDIT PLATE MODAL ---------- */}
-      {editingPlateDriver && (
+      {canEdit && editingPlateDriver && (
         <div className="ad-modal-backdrop" onClick={() => !editPlateBusy && setEditingPlateDriver(null)}>
           <div className="ad-modal" onClick={(e) => e.stopPropagation()} role="dialog" aria-modal="true">
             <h3>Change Assigned Plate</h3>
@@ -1841,7 +1851,7 @@ export default function AdminDashboard() {
       )}
 
       {/* ---------- Geofence editor modal ---------- */}
-      {geoEditorOpen && (
+      {canEdit && geoEditorOpen && (
         <div className="ad-modal-backdrop" onClick={() => setGeoEditorOpen(false)}>
           <div className="ad-modal" onClick={(e) => e.stopPropagation()} role="dialog" aria-modal="true" aria-labelledby="geo-title">
             <h3 id="geo-title">Edit geofence</h3>
@@ -1916,7 +1926,7 @@ export default function AdminDashboard() {
       )}
 
       {/* ---------- DELETE range modal ---------- */}
-      {deleteRangeOpen && (
+      {canDelete && deleteRangeOpen && (
         <div className="ad-modal-backdrop" onClick={() => !deleteBusy && setDeleteRangeOpen(false)}>
           <div className="ad-modal" onClick={(e) => e.stopPropagation()} role="dialog" aria-modal="true" aria-labelledby="delete-range-title">
             <h3 id="delete-range-title">Delete attendance by date range</h3>
@@ -1967,11 +1977,13 @@ export default function AdminDashboard() {
               history stays intact.
             </p>
 
-            <div style={{ display: 'flex', justifyContent: 'flex-end' }}>
-              <button className="ad-btn export" onClick={() => setNewDriverOpen(true)}>
-                ＋ Add driver
-              </button>
-            </div>
+            {canEdit && (
+              <div style={{ display: 'flex', justifyContent: 'flex-end' }}>
+                <button className="ad-btn export" onClick={() => setNewDriverOpen(true)}>
+                  ＋ Add driver
+                </button>
+              </div>
+            )}
 
             <div style={{ maxHeight: '55vh', overflowY: 'auto', marginTop: 4 }}>
               {allDrivers.length === 0 ? (
@@ -1992,7 +2004,7 @@ export default function AdminDashboard() {
                           {d.plate_number || 'No plate assigned'}
                         </div>
                       </div>
-                      {canDelete && (
+                      {canEdit && (
                         d.active ? (
                           <button
                             className="ad-btn danger"
@@ -2025,7 +2037,7 @@ export default function AdminDashboard() {
       )}
 
       {/* ========== ADD DRIVER MODAL ========== */}
-      {newDriverOpen && (
+      {canEdit && newDriverOpen && (
         <div className="ad-modal-backdrop" onClick={() => !newDriverBusy && setNewDriverOpen(false)}>
           <div className="ad-modal" onClick={(e) => e.stopPropagation()} role="dialog" aria-modal="true">
             <h3>Add driver</h3>
@@ -2076,7 +2088,7 @@ export default function AdminDashboard() {
       )}
 
       {/* ========== DEACTIVATE / DELETE DRIVER MODAL ========== */}
-      {driverToDelete && (
+      {canEdit && driverToDelete && (
         <div className="ad-modal-backdrop" onClick={() => !driverDeleteBusy && setDriverToDelete(null)}>
           <div className="ad-modal" onClick={(e) => e.stopPropagation()} role="dialog" aria-modal="true">
             <h3>Remove {driverToDelete.full_name}?</h3>
